@@ -98,6 +98,7 @@ uint8_t vl53l5cx_write(VL53L5CX_Platform *platform, uint16_t addr, uint8_t *buf,
 #define vl53lx_check_data_ready         vl53l5cx_check_data_ready
 #define vl53lx_set_ranging_mode         vl53l5cx_set_ranging_mode
 #define vl53lx_set_ranging_frequency_hz vl53l5cx_set_ranging_frequency_hz
+#define vl53lx_set_i2c_address          vl53l5cx_set_i2c_address
 
 #define VL53LX_RESOLUTION_8X8           VL53L5CX_RESOLUTION_8X8
 #define VL53LX_RANGING_MODE_CONTINUOUS  VL53L5CX_RANGING_MODE_CONTINUOUS

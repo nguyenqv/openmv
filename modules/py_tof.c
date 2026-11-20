@@ -30,6 +30,7 @@
 #include "board_config.h"
 
 #if (MICROPY_PY_TOF == 1)
+#include <string.h>
 #include "omv_i2c.h"
 #include "umalloc.h"
 #include "py_assert.h"
@@ -143,7 +144,7 @@ static void tof_fill_image_float_obj(image_t *img, mp_obj_t *data, const uint8_t
 }
 
 #if OMV_TOF_VL53LX_ENABLE
-static int tof_vl53lx_start(vl53lx_dev_t *vl53lx_dev) {
+static int tof_vl53lx_start_fps(vl53lx_dev_t *vl53lx_dev, int fps) {
     uint8_t is_alive = 0;
 
     // Wait for the sensor to come up after a power-cycle and check its device ID.
@@ -170,7 +171,7 @@ static int tof_vl53lx_start(vl53lx_dev_t *vl53lx_dev) {
     // Set ranging frequency (FPS).
     // For 4x4 the allowed ranging frequency range is 1 -> 60.
     // For 8x8 the allowed ranging frequency range is 1 -> 15.
-    if (vl53lx_set_ranging_frequency_hz(vl53lx_dev, 15) != 0) {
+    if (vl53lx_set_ranging_frequency_hz(vl53lx_dev, fps) != 0) {
         return -1;
     }
 
@@ -195,6 +196,10 @@ static int tof_vl53lx_start(vl53lx_dev_t *vl53lx_dev) {
     return 0;
 }
 
+static int tof_vl53lx_start(vl53lx_dev_t *vl53lx_dev) {
+    return tof_vl53lx_start_fps(vl53lx_dev, 15);
+}
+
 static int tof_vl53lx_recover(vl53lx_dev_t *vl53lx_dev) {
     // Deinit I2C, hard-reset device and reinit I2C
     omv_i2c_deinit(&tof_bus);
@@ -204,7 +209,15 @@ static int tof_vl53lx_recover(vl53lx_dev_t *vl53lx_dev) {
     return tof_vl53lx_start(vl53lx_dev);
 }
 
-static void tof_vl53lx_get_depth(vl53lx_dev_t *vl53lx_dev, float *frame, uint8_t *status, int timeout) {
+// Set when data_ready() has seen a new frame. vl53lx_check_data_ready() consumes the
+// frame-ready condition (it records the stream count), so without this the read that
+// follows a data_ready() would wait for the NEXT frame, a whole period at 15 Hz.
+static bool vl53lx_frame_pending = false;
+
+// One valid frame into frame/status, or -1 if the part timed out or kept returning
+// corrupted frames. Does not recover the part; the caller knows how.
+static int tof_vl53lx_read_frame(vl53lx_dev_t *vl53lx_dev, bool *pending, float *frame,
+                                 uint8_t *status, int timeout) {
     // Note depending on the config in platform.h, this struct can be too big to alloc on the stack.
     vl53lx_data_t ranging_data;
 
@@ -214,25 +227,25 @@ static void tof_vl53lx_get_depth(vl53lx_dev_t *vl53lx_dev, float *frame, uint8_t
     for (int retry = 0; ; retry++) {
         uint8_t frame_ready = 0;
 
-        // Wait for a new frame. GO2 errors (non-zero status) are transient, keep polling.
-        for (mp_uint_t start = mp_hal_ticks_ms(); ; mp_hal_delay_ms(1)) {
+        // Wait for a new frame, unless data_ready() already saw one. GO2 errors (non-zero
+        // status) are transient, keep polling.
+        for (mp_uint_t start = mp_hal_ticks_ms(); !*pending; mp_hal_delay_ms(1)) {
             if (vl53lx_check_data_ready(vl53lx_dev, &frame_ready) == 0 && frame_ready) {
                 break;
             }
 
             if ((timeout > 0) && (mp_hal_ticks_ms() - start) >= timeout) {
-                tof_vl53lx_recover(vl53lx_dev);
-                mp_raise_msg(&mp_type_RuntimeError, MP_ERROR_TEXT("VL53LX ranging failed"));
+                return -1;
             }
         }
+        *pending = false;
 
         if (vl53lx_get_ranging_data(vl53lx_dev, &ranging_data) == 0) {
             break;
         }
 
         if (retry >= 2) {
-            tof_vl53lx_recover(vl53lx_dev);
-            mp_raise_msg(&mp_type_RuntimeError, MP_ERROR_TEXT("VL53LX ranging failed"));
+            return -1;
         }
     }
 
@@ -242,6 +255,25 @@ static void tof_vl53lx_get_depth(vl53lx_dev_t *vl53lx_dev, float *frame, uint8_t
         frame[i] = (float) ranging_data.distance_mm[i];
         status[i] = ranging_data.target_status[i];
     }
+    return 0;
+}
+
+static void tof_vl53lx_get_depth(vl53lx_dev_t *vl53lx_dev, float *frame, uint8_t *status, int timeout) {
+    if (tof_vl53lx_read_frame(vl53lx_dev, &vl53lx_frame_pending, frame, status, timeout) != 0) {
+        vl53lx_frame_pending = false;
+        tof_vl53lx_recover(vl53lx_dev);
+        mp_raise_msg(&mp_type_RuntimeError, MP_ERROR_TEXT("VL53LX ranging failed"));
+    }
+}
+
+// Non-blocking: whether a frame is waiting. False on a transient GO2 error, as the
+// read loop above treats those.
+static bool tof_vl53lx_data_ready(vl53lx_dev_t *vl53lx_dev, bool *pending) {
+    uint8_t frame_ready = 0;
+    if (!*pending && vl53lx_check_data_ready(vl53lx_dev, &frame_ready) == 0 && frame_ready) {
+        *pending = true;
+    }
+    return *pending;
 }
 
 static mp_obj_t tof_get_depth_obj(int w, int h, float *frame, uint8_t *status, bool mirror,
@@ -318,6 +350,9 @@ static mp_obj_t py_tof_reset() {
     tof_width = 0;
     tof_height = 0;
     tof_transposed = false;
+    #if OMV_TOF_VL53LX_ENABLE
+    vl53lx_frame_pending = false;
+    #endif
 
     if (tof_sensor != OMV_TOF_NONE) {
         #if OMV_TOF_VL53LX_ENABLE
@@ -716,6 +751,248 @@ mp_obj_t py_tof_snapshot(size_t n_args, const mp_obj_t *pos_args, mp_map_t *kw_a
 }
 static MP_DEFINE_CONST_FUN_OBJ_KW(py_tof_snapshot_obj, 0, py_tof_snapshot);
 
+static mp_obj_t py_tof_data_ready() {
+    switch (tof_sensor) {
+        #if OMV_TOF_VL53LX_ENABLE
+        case OMV_TOF_VL53LX_ID:
+            return mp_obj_new_bool(tof_vl53lx_data_ready(&vl53lx_dev, &vl53lx_frame_pending));
+        #endif
+        default:
+            mp_raise_msg(&mp_type_RuntimeError, MP_ERROR_TEXT("TOF sensor is not initialized"));
+    }
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(py_tof_data_ready_obj, py_tof_data_ready);
+
+#if OMV_TOF_VL53LX_ENABLE
+// ---------------------------------------------------------------------------
+// External arrays: tof.TOF(bus, address=0x52, speed=I2C_SPEED_FULL, fps=15)
+//
+// The built-in sensor above is a compile-time singleton on OMV_TOF_I2C_ID. The
+// ULD itself is instance-based -- every call takes its own configuration struct
+// -- so extra parts on a user bus need only a struct of their own, a shared bus
+// handle, and an address. Nothing here touches the built-in part's power or
+// reset pin: an external part's XSHUT is a user GPIO, driven from Python for the
+// re-addressing sequence (hold every part in reset, release one, construct it at
+// 0x52, set_address(new), repeat). read_depth() returns the same
+// (depth, min, max, status) tuple as the module function.
+//
+// Addresses are 8-bit, as everywhere else in this module (0x52 is the part's
+// default); omv_i2c shifts them itself.
+// ---------------------------------------------------------------------------
+#define OMV_TOF_EXT_MAX_BUS     (8)
+
+static omv_i2c_t ext_bus[OMV_TOF_EXT_MAX_BUS];
+static uint8_t ext_bus_refs[OMV_TOF_EXT_MAX_BUS];
+
+// omv_i2c_init reprograms the peripheral and omv_i2c_deinit on ANY handle takes
+// it down for every user, so all instances on one bus share one handle and the
+// last one out closes it.
+static omv_i2c_t *ext_bus_acquire(uint32_t bus_id, uint32_t speed) {
+    if (bus_id >= OMV_TOF_EXT_MAX_BUS) {
+        mp_raise_msg(&mp_type_ValueError, MP_ERROR_TEXT("Invalid I2C bus"));
+    }
+    if (ext_bus_refs[bus_id] == 0) {
+        if (omv_i2c_init(&ext_bus[bus_id], bus_id, speed) != 0) {
+            mp_raise_msg(&mp_type_OSError, MP_ERROR_TEXT("I2C bus init failed"));
+        }
+    } else if (ext_bus[bus_id].speed != speed) {
+        mp_raise_msg(&mp_type_ValueError, MP_ERROR_TEXT("I2C bus is open at a different speed"));
+    }
+    ext_bus_refs[bus_id]++;
+    return &ext_bus[bus_id];
+}
+
+static void ext_bus_release(uint32_t bus_id) {
+    if (bus_id < OMV_TOF_EXT_MAX_BUS && ext_bus_refs[bus_id] > 0) {
+        if (--ext_bus_refs[bus_id] == 0) {
+            omv_i2c_deinit(&ext_bus[bus_id]);
+        }
+    }
+}
+
+typedef struct _py_tof_obj_t {
+    mp_obj_base_t base;
+    vl53lx_dev_t dev;
+    int bus_id;
+    int fps;
+    bool running;
+    bool pending;
+} py_tof_obj_t;
+
+extern const mp_obj_type_t py_tof_TOF_type;
+
+static py_tof_obj_t *py_tof_TOF_self(mp_obj_t self_in) {
+    py_tof_obj_t *self = MP_OBJ_TO_PTR(self_in);
+    if (!self->running) {
+        mp_raise_msg(&mp_type_RuntimeError, MP_ERROR_TEXT("TOF instance is deinitialized"));
+    }
+    return self;
+}
+
+// The external counterpart of tof_vl53lx_recover(): the bus is shared with the
+// other instances, so it is clocked free rather than torn down, and the part is
+// restarted at its own frame rate rather than power-cycled.
+static int tof_vl53lx_ext_recover(py_tof_obj_t *self) {
+    self->pending = false;
+    omv_i2c_pulse_scl(self->dev.platform.bus);
+    return tof_vl53lx_start_fps(&self->dev, self->fps);
+}
+
+static mp_obj_t py_tof_TOF_make_new(const mp_obj_type_t *type, size_t n_args, size_t n_kw, const mp_obj_t *all_args) {
+    enum { ARG_bus, ARG_address, ARG_speed, ARG_fps };
+    static const mp_arg_t allowed_args[] = {
+        { MP_QSTR_bus, MP_ARG_REQUIRED | MP_ARG_INT, {.u_int = 0 } },
+        { MP_QSTR_address, MP_ARG_INT, {.u_int = OMV_TOF_VL53LX_ADDR } },
+        { MP_QSTR_speed, MP_ARG_INT | MP_ARG_KW_ONLY, {.u_int = OMV_I2C_SPEED_FULL } },
+        { MP_QSTR_fps, MP_ARG_INT | MP_ARG_KW_ONLY, {.u_int = 15 } },
+    };
+
+    // Parse args.
+    mp_arg_val_t args[MP_ARRAY_SIZE(allowed_args)];
+    mp_arg_parse_all_kw_array(n_args, n_kw, all_args, MP_ARRAY_SIZE(allowed_args), allowed_args, args);
+
+    int address = args[ARG_address].u_int;
+    if (address < 0x02 || address > 0xFE || (address & 1)) {
+        mp_raise_msg(&mp_type_ValueError, MP_ERROR_TEXT("Address must be an even 8-bit I2C address"));
+    }
+    int fps = args[ARG_fps].u_int;
+    if (fps < 1 || fps > 15) {
+        mp_raise_msg(&mp_type_ValueError, MP_ERROR_TEXT("fps must be 1..15 at 8x8"));
+    }
+    int speed = args[ARG_speed].u_int;
+    if (speed < OMV_I2C_SPEED_STANDARD || speed > OMV_I2C_SPEED_FAST) {
+        mp_raise_msg(&mp_type_ValueError, MP_ERROR_TEXT("Invalid I2C speed"));
+    }
+
+    py_tof_obj_t *self = mp_obj_malloc_with_finaliser(py_tof_obj_t, &py_tof_TOF_type);
+    memset(&self->dev, 0, sizeof(self->dev));
+    self->bus_id = args[ARG_bus].u_int;
+    self->fps = fps;
+    self->running = false;
+    self->pending = false;
+    self->dev.platform.bus = ext_bus_acquire(self->bus_id, speed);
+    self->dev.platform.address = address;
+
+    // vl53lx_init uploads the part's ~86 KB firmware over the bus: about 2 s at
+    // 400 kHz, 1 s at 1 MHz, per part.
+    if (tof_vl53lx_start_fps(&self->dev, fps) != 0 && tof_vl53lx_ext_recover(self) != 0) {
+        ext_bus_release(self->bus_id);
+        mp_raise_msg(&mp_type_RuntimeError, MP_ERROR_TEXT("Failed to init the VL53LX at this address"));
+    }
+    self->running = true;
+    return MP_OBJ_FROM_PTR(self);
+}
+
+static mp_obj_t py_tof_TOF_deinit(mp_obj_t self_in) {
+    py_tof_obj_t *self = MP_OBJ_TO_PTR(self_in);
+    if (self->running) {
+        vl53lx_stop_ranging(&self->dev);
+        ext_bus_release(self->bus_id);
+        self->running = false;
+        self->pending = false;
+    }
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(py_tof_TOF_deinit_obj, py_tof_TOF_deinit);
+
+static mp_obj_t py_tof_TOF_data_ready(mp_obj_t self_in) {
+    py_tof_obj_t *self = py_tof_TOF_self(self_in);
+    return mp_obj_new_bool(tof_vl53lx_data_ready(&self->dev, &self->pending));
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(py_tof_TOF_data_ready_obj, py_tof_TOF_data_ready);
+
+static mp_obj_t py_tof_TOF_read_depth(size_t n_args, const mp_obj_t *pos_args, mp_map_t *kw_args) {
+    enum { ARG_hmirror, ARG_vflip, ARG_transpose, ARG_timeout };
+    static const mp_arg_t allowed_args[] = {
+        { MP_QSTR_hmirror, MP_ARG_INT | MP_ARG_KW_ONLY,  {.u_bool = false } },
+        { MP_QSTR_vflip, MP_ARG_INT | MP_ARG_KW_ONLY,  {.u_bool = false } },
+        { MP_QSTR_transpose, MP_ARG_INT | MP_ARG_KW_ONLY,  {.u_bool = false } },
+        { MP_QSTR_timeout, MP_ARG_INT | MP_ARG_KW_ONLY,  {.u_int = 200 } },
+    };
+
+    // Parse args.
+    py_tof_obj_t *self = py_tof_TOF_self(pos_args[0]);
+    mp_arg_val_t args[MP_ARRAY_SIZE(allowed_args)];
+    mp_arg_parse_all(n_args - 1, pos_args + 1, kw_args, MP_ARRAY_SIZE(allowed_args), allowed_args, args);
+
+    size_t zones = OMV_TOF_VL53LX_WIDTH * OMV_TOF_VL53LX_HEIGHT;
+    float *frame = uma_malloc(zones * sizeof(float), UMA_DTCM);
+    uint8_t *status = uma_malloc(zones * sizeof(uint8_t), UMA_DTCM);
+    if (tof_vl53lx_read_frame(&self->dev, &self->pending, frame, status, args[ARG_timeout].u_int) != 0) {
+        uma_free(status);
+        uma_free(frame);
+        tof_vl53lx_ext_recover(self);
+        mp_raise_msg(&mp_type_RuntimeError, MP_ERROR_TEXT("VL53LX ranging failed"));
+    }
+    mp_obj_t result = tof_get_depth_obj(OMV_TOF_VL53LX_WIDTH, OMV_TOF_VL53LX_HEIGHT, frame, status,
+                                        !args[ARG_hmirror].u_bool, args[ARG_vflip].u_bool,
+                                        args[ARG_transpose].u_bool, true);
+    uma_free(status);
+    uma_free(frame);
+    return result;
+}
+static MP_DEFINE_CONST_FUN_OBJ_KW(py_tof_TOF_read_depth_obj, 1, py_tof_TOF_read_depth);
+
+static mp_obj_t py_tof_TOF_set_address(mp_obj_t self_in, mp_obj_t address_in) {
+    py_tof_obj_t *self = py_tof_TOF_self(self_in);
+    int address = mp_obj_get_int(address_in);
+    if (address < 0x02 || address > 0xFE || (address & 1)) {
+        mp_raise_msg(&mp_type_ValueError, MP_ERROR_TEXT("Address must be an even 8-bit I2C address"));
+    }
+    // The ULD writes the new address to the part and updates its own
+    // platform.address, so the next transfer already goes to the new one.
+    if (vl53lx_set_i2c_address(&self->dev, address) != 0) {
+        mp_raise_msg(&mp_type_OSError, MP_ERROR_TEXT("VL53LX re-address failed"));
+    }
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_2(py_tof_TOF_set_address_obj, py_tof_TOF_set_address);
+
+static mp_obj_t py_tof_TOF_address(mp_obj_t self_in) {
+    return mp_obj_new_int(py_tof_TOF_self(self_in)->dev.platform.address);
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(py_tof_TOF_address_obj, py_tof_TOF_address);
+
+static mp_obj_t py_tof_TOF_width(mp_obj_t self_in) {
+    py_tof_TOF_self(self_in);
+    return mp_obj_new_int(OMV_TOF_VL53LX_WIDTH);
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(py_tof_TOF_width_obj, py_tof_TOF_width);
+
+static mp_obj_t py_tof_TOF_height(mp_obj_t self_in) {
+    py_tof_TOF_self(self_in);
+    return mp_obj_new_int(OMV_TOF_VL53LX_HEIGHT);
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(py_tof_TOF_height_obj, py_tof_TOF_height);
+
+static mp_obj_t py_tof_TOF_refresh(mp_obj_t self_in) {
+    return mp_obj_new_int(py_tof_TOF_self(self_in)->fps);
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(py_tof_TOF_refresh_obj, py_tof_TOF_refresh);
+
+static const mp_rom_map_elem_t py_tof_TOF_locals_dict_table[] = {
+    { MP_ROM_QSTR(MP_QSTR___name__),            MP_ROM_QSTR(MP_QSTR_TOF) },
+    { MP_ROM_QSTR(MP_QSTR___del__),             MP_ROM_PTR(&py_tof_TOF_deinit_obj) },
+    { MP_ROM_QSTR(MP_QSTR_deinit),              MP_ROM_PTR(&py_tof_TOF_deinit_obj) },
+    { MP_ROM_QSTR(MP_QSTR_data_ready),          MP_ROM_PTR(&py_tof_TOF_data_ready_obj) },
+    { MP_ROM_QSTR(MP_QSTR_read_depth),          MP_ROM_PTR(&py_tof_TOF_read_depth_obj) },
+    { MP_ROM_QSTR(MP_QSTR_set_address),         MP_ROM_PTR(&py_tof_TOF_set_address_obj) },
+    { MP_ROM_QSTR(MP_QSTR_address),             MP_ROM_PTR(&py_tof_TOF_address_obj) },
+    { MP_ROM_QSTR(MP_QSTR_width),               MP_ROM_PTR(&py_tof_TOF_width_obj) },
+    { MP_ROM_QSTR(MP_QSTR_height),              MP_ROM_PTR(&py_tof_TOF_height_obj) },
+    { MP_ROM_QSTR(MP_QSTR_refresh),             MP_ROM_PTR(&py_tof_TOF_refresh_obj) },
+};
+static MP_DEFINE_CONST_DICT(py_tof_TOF_locals_dict, py_tof_TOF_locals_dict_table);
+
+MP_DEFINE_CONST_OBJ_TYPE(
+    py_tof_TOF_type,
+    MP_QSTR_TOF,
+    MP_TYPE_FLAG_NONE,
+    make_new, py_tof_TOF_make_new,
+    locals_dict, &py_tof_TOF_locals_dict
+    );
+#endif // OMV_TOF_VL53LX_ENABLE
+
 static const mp_rom_map_elem_t globals_dict_table[] = {
     { MP_ROM_QSTR(MP_QSTR___name__),            MP_ROM_QSTR(MP_QSTR_tof) },
     #if OMV_TOF_VL53LX_ENABLE
@@ -728,9 +1005,17 @@ static const mp_rom_map_elem_t globals_dict_table[] = {
     { MP_ROM_QSTR(MP_QSTR_width),               MP_ROM_PTR(&py_tof_width_obj) },
     { MP_ROM_QSTR(MP_QSTR_height),              MP_ROM_PTR(&py_tof_height_obj) },
     { MP_ROM_QSTR(MP_QSTR_refresh),             MP_ROM_PTR(&py_tof_refresh_obj) },
+    { MP_ROM_QSTR(MP_QSTR_data_ready),          MP_ROM_PTR(&py_tof_data_ready_obj) },
     { MP_ROM_QSTR(MP_QSTR_read_depth),          MP_ROM_PTR(&py_tof_read_depth_obj) },
     { MP_ROM_QSTR(MP_QSTR_draw_depth),          MP_ROM_PTR(&py_tof_draw_depth_obj) },
-    { MP_ROM_QSTR(MP_QSTR_snapshot),            MP_ROM_PTR(&py_tof_snapshot_obj) }
+    { MP_ROM_QSTR(MP_QSTR_snapshot),            MP_ROM_PTR(&py_tof_snapshot_obj) },
+    #if OMV_TOF_VL53LX_ENABLE
+    // External VL53LX arrays on a user bus; see py_tof_TOF_make_new.
+    { MP_ROM_QSTR(MP_QSTR_TOF),                 MP_ROM_PTR(&py_tof_TOF_type) },
+    { MP_ROM_QSTR(MP_QSTR_I2C_SPEED_STANDARD),  MP_ROM_INT(OMV_I2C_SPEED_STANDARD) },
+    { MP_ROM_QSTR(MP_QSTR_I2C_SPEED_FULL),      MP_ROM_INT(OMV_I2C_SPEED_FULL) },
+    { MP_ROM_QSTR(MP_QSTR_I2C_SPEED_FAST),      MP_ROM_INT(OMV_I2C_SPEED_FAST) },
+    #endif
 };
 
 static MP_DEFINE_CONST_DICT(globals_dict, globals_dict_table);
