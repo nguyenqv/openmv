@@ -80,7 +80,10 @@ uint8_t vl53l5cx_write(VL53L5CX_Platform *platform, uint16_t addr, uint8_t *buf,
 #define VL53L5CX_WaitMs(platform, ms) ({ mp_hal_delay_ms(ms); 0; })
 #define VL53L5CX_SwapBuffer(buf, size) vl53l5cx_swap(buf, size)
 
-// Driver shim layer.
+// Driver shim layer: the names py_tof.c drives the BUILT-IN part by. A build
+// that also carries the VL53L8CX ULD has a VL53L8CX built in, and its platform.h
+// defines them; this ULD is then there for external parts only.
+#if !OMV_TOF_VL53L8CX_ENABLE
 #define vl53lx_dev_t                    VL53L5CX_Configuration
 #define vl53lx_data_t                   VL53L5CX_ResultsData
 
@@ -102,5 +105,6 @@ uint8_t vl53l5cx_write(VL53L5CX_Platform *platform, uint16_t addr, uint8_t *buf,
 
 #define VL53LX_RESOLUTION_8X8           VL53L5CX_RESOLUTION_8X8
 #define VL53LX_RANGING_MODE_CONTINUOUS  VL53L5CX_RANGING_MODE_CONTINUOUS
+#endif // !OMV_TOF_VL53L8CX_ENABLE
 
 #endif	// __VL53L5CX_PLATFORM_H__
