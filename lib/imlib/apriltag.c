@@ -300,7 +300,14 @@ void imlib_find_apriltags(list_t *out, image_t *ptr, rectangle_t *roi, apriltag_
 
 #ifdef IMLIB_ENABLE_FIND_RECTS
 void imlib_find_rects(list_t *out, image_t *ptr, rectangle_t *roi, uint32_t threshold) {
-    int r_diag_len = fast_roundf(fast_sqrtf((roi->w * roi->w) + (roi->h * roi->h))) * 2;
+    // Sized for the image, not the roi. Each quad edge below is clipped to
+    // the IMAGE (lb_clip_line(..., 0, 0, ptr->w, ptr->h)) and trace_line()
+    // writes one entry per pixel of it with no bound, so an edge can be as
+    // long as the image's longer side. Nothing confines a quad's corners to
+    // the roi, and sized for the roi's diagonal a long edge overran all
+    // three buffers: with roi (230, 141, 90, 35) in a 320x200 image they
+    // held 194 entries for edges of up to 320.
+    int r_diag_len = fast_roundf(fast_sqrtf((ptr->w * ptr->w) + (ptr->h * ptr->h))) * 2;
 
     apriltag_detector_t *td = apriltag_detector_create();
     td->nthreads = 1;
