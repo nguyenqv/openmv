@@ -378,6 +378,11 @@ void omv_protocol_deinit(void);
 // Helper function to check if the transport is active.
 bool omv_protocol_is_active(void);
 
+// Whether a USB host has configured this board: 1 if one has, 0 if none
+// has, -1 where the board's USB stack cannot tell. A charger or a power
+// bank never configures it. The weak default is in modules/py_omv.c.
+int omv_usb_host_connected(void);
+
 // Helper function to exec scripts in stdio buffer.
 // Returns false, if no script is ready, true on executing the script.
 bool omv_protocol_exec_script(void);

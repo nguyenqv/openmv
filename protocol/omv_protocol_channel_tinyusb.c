@@ -174,6 +174,12 @@ void tud_event_hook_cb(uint8_t rhport, uint32_t eventid, bool in_isr) {
     }
 }
 
+// A host has enumerated the board and set its configuration, so it can
+// mount the drive. Stays set until the next bus reset.
+int omv_usb_host_connected(void) {
+    return tud_mounted() ? 1 : 0;
+}
+
 // USB Channel
 const omv_protocol_channel_t omv_usb_channel = {
     .priv = NULL,

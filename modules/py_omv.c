@@ -78,6 +78,21 @@ static mp_obj_t py_omv_debug_mode() {
 }
 static MP_DEFINE_CONST_FUN_OBJ_0(py_omv_debug_mode_obj, py_omv_debug_mode);
 
+// The board's USB stack defines this where it can tell
+// (protocol/omv_protocol_channel_tinyusb.c); here it cannot.
+__attribute__((weak)) int omv_usb_host_connected(void) {
+    return -1;
+}
+
+// True while a USB host (a computer) has configured the board and can
+// mount its drive, False on a charger, a power bank or no cable, None
+// where the USB stack cannot tell. debug_mode() is the IDE only.
+static mp_obj_t py_omv_usb_host() {
+    int state = omv_usb_host_connected();
+    return (state < 0) ? mp_const_none : mp_obj_new_bool(state);
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(py_omv_usb_host_obj, py_omv_usb_host);
+
 static const mp_rom_map_elem_t globals_dict_table[] = {
     { MP_ROM_QSTR(MP_QSTR___name__),        MP_OBJ_NEW_QSTR(MP_QSTR_omv) },
     { MP_ROM_QSTR(MP_QSTR_version_major),   MP_ROM_INT(OMV_FIRMWARE_VERSION_MAJOR) },
@@ -87,7 +102,8 @@ static const mp_rom_map_elem_t globals_dict_table[] = {
     { MP_ROM_QSTR(MP_QSTR_arch),            MP_ROM_PTR(&py_omv_arch_obj) },
     { MP_ROM_QSTR(MP_QSTR_board_type),      MP_ROM_PTR(&py_omv_board_type_obj) },
     { MP_ROM_QSTR(MP_QSTR_board_id),        MP_ROM_PTR(&py_omv_board_id_obj) },
-    { MP_ROM_QSTR(MP_QSTR_debug_mode),      MP_ROM_PTR(&py_omv_debug_mode_obj) }
+    { MP_ROM_QSTR(MP_QSTR_debug_mode),      MP_ROM_PTR(&py_omv_debug_mode_obj) },
+    { MP_ROM_QSTR(MP_QSTR_usb_host),        MP_ROM_PTR(&py_omv_usb_host_obj) }
 };
 
 static MP_DEFINE_CONST_DICT(globals_dict, globals_dict_table);
