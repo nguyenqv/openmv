@@ -299,7 +299,7 @@ void imlib_find_apriltags(list_t *out, image_t *ptr, rectangle_t *roi, apriltag_
 #endif //IMLIB_ENABLE_APRILTAGS
 
 #ifdef IMLIB_ENABLE_FIND_RECTS
-void imlib_find_rects(list_t *out, image_t *ptr, rectangle_t *roi, uint32_t threshold) {
+void imlib_find_rects(list_t *out, image_t *ptr, rectangle_t *roi, uint32_t threshold, bool keep_overlapping) {
     // Sized for the image, not the roi. Each quad edge below is clipped to
     // the IMAGE (lb_clip_line(..., 0, 0, ptr->w, ptr->h)) and trace_line()
     // writes one entry per pixel of it with no bound, so an edge can be as
@@ -372,39 +372,47 @@ void imlib_find_rects(list_t *out, image_t *ptr, rectangle_t *roi, uint32_t thre
         }
     }
 
-    // Remove overlapping quads.
-    zarray_t *poly0 = g2d_polygon_create_zeros(4);
-    zarray_t *poly1 = g2d_polygon_create_zeros(4);
+    // Remove overlapping quads, unless the caller keeps them. Of two that
+    // overlap, the later in the list goes, and the order is the quad
+    // finder's: a rectangle with any smaller quad inside it that happens
+    // to be listed first is dropped here, before the caller can weigh
+    // one against the other. Measured on a 264x210 px taped window at
+    // 320x200: 7 to 12 quads in the searched area, the window's fifth to
+    // ninth, and the window returned in about half the frames.
+    if (!keep_overlapping) {
+        zarray_t *poly0 = g2d_polygon_create_zeros(4);
+        zarray_t *poly1 = g2d_polygon_create_zeros(4);
 
-    for (int i0 = 0; i0 < zarray_size(detections); i0++) {
-        struct quad *det0;
-        zarray_get_volatile(detections, i0, &det0);
-
-        for (int k = 0; k < 4; k++) {
-            double p[2] = { det0->p[k][0], det0->p[k][1] };
-            zarray_set(poly0, k, p, NULL);
-        }
-
-        for (int i1 = i0 + 1; i1 < zarray_size(detections); i1++) {
-            struct quad *det1;
-            zarray_get_volatile(detections, i1, &det1);
+        for (int i0 = 0; i0 < zarray_size(detections); i0++) {
+            struct quad *det0;
+            zarray_get_volatile(detections, i0, &det0);
 
             for (int k = 0; k < 4; k++) {
-                double p[2] = { det1->p[k][0], det1->p[k][1] };
-                zarray_set(poly1, k, p, NULL);
+                double p[2] = { det0->p[k][0], det0->p[k][1] };
+                zarray_set(poly0, k, p, NULL);
             }
 
-            if (g2d_polygon_overlaps_polygon(poly0, poly1)) {
-                matd_destroy(det1->H);
-                matd_destroy(det1->Hinv);
-                zarray_remove_index(detections, i1, 1);
-                i1--;
+            for (int i1 = i0 + 1; i1 < zarray_size(detections); i1++) {
+                struct quad *det1;
+                zarray_get_volatile(detections, i1, &det1);
+
+                for (int k = 0; k < 4; k++) {
+                    double p[2] = { det1->p[k][0], det1->p[k][1] };
+                    zarray_set(poly1, k, p, NULL);
+                }
+
+                if (g2d_polygon_overlaps_polygon(poly0, poly1)) {
+                    matd_destroy(det1->H);
+                    matd_destroy(det1->Hinv);
+                    zarray_remove_index(detections, i1, 1);
+                    i1--;
+                }
             }
         }
-    }
 
-    zarray_destroy(poly0);
-    zarray_destroy(poly1);
+        zarray_destroy(poly0);
+        zarray_destroy(poly1);
+    }
 
     list_init(out, sizeof(find_rects_list_lnk_data_t));
 

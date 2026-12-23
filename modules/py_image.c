@@ -3350,10 +3350,15 @@ static const qstr rect_fields[] = {
 };
 
 static mp_obj_t py_image_find_rects(size_t n_args, const mp_obj_t *pos_args, mp_map_t *kw_args) {
-    enum { ARG_roi, ARG_threshold };
+    // overlapping=True returns every rectangle found. Without it, of any
+    // two that overlap only the one the quad finder happened to list
+    // first is returned, so a large rectangle is lost to any small one
+    // inside it that is listed earlier, and the caller cannot choose.
+    enum { ARG_roi, ARG_threshold, ARG_overlapping };
     static const mp_arg_t allowed_args[] = {
-        { MP_QSTR_roi,       MP_ARG_OBJ | MP_ARG_KW_ONLY, {.u_rom_obj = MP_ROM_NONE} },
-        { MP_QSTR_threshold, MP_ARG_INT | MP_ARG_KW_ONLY, {.u_int = 1000} },
+        { MP_QSTR_roi,         MP_ARG_OBJ | MP_ARG_KW_ONLY,  {.u_rom_obj = MP_ROM_NONE} },
+        { MP_QSTR_threshold,   MP_ARG_INT | MP_ARG_KW_ONLY,  {.u_int = 1000} },
+        { MP_QSTR_overlapping, MP_ARG_BOOL | MP_ARG_KW_ONLY, {.u_bool = false} },
     };
     image_t *image = py_helper_arg_to_image(pos_args[0], ARG_IMAGE_ANY);
     mp_arg_val_t args[MP_ARRAY_SIZE(allowed_args)];
@@ -3362,7 +3367,7 @@ static mp_obj_t py_image_find_rects(size_t n_args, const mp_obj_t *pos_args, mp_
     uint32_t threshold = args[ARG_threshold].u_int;
 
     list_t out;
-    imlib_find_rects(&out, image, &roi, threshold);
+    imlib_find_rects(&out, image, &roi, threshold, args[ARG_overlapping].u_bool);
 
     mp_obj_list_t *objects_list = mp_obj_new_list(list_size(&out), NULL);
     for (size_t i = 0; list_size(&out); i++) {
